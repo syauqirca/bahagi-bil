@@ -363,6 +363,25 @@
     body{padding:28px 8px 60px;}
     .receipt{padding:6px 16px 18px;}
   }
+  /* Diskaun */
+  .order-wrap{display:none;margin:2px 0 0 25px;}
+  .order-wrap.on{display:block;}
+  .order-switch{
+    display:flex;border:1px solid var(--line);border-radius:3px;overflow:hidden;background:#fffdf7;
+  }
+  .order-btn{
+    flex:1;border:none;background:transparent;cursor:pointer;
+    font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--ink-soft);
+    padding:9px 6px;line-height:1.3;
+  }
+  .order-btn + .order-btn{border-left:1px solid var(--line);}
+  .order-btn.active{background:var(--duit);color:#fffdf7;font-weight:600;}
+  .order-hint{
+    margin:6px 0 0;font-size:10.5px;color:var(--ink-soft);
+    font-family:'IBM Plex Mono',monospace;line-height:1.5;
+  }
+  .rline.discount span:first-child{color:var(--duit);}
+  .rline.discount .amt{color:var(--duit);}
 </style>
 </head>
 <body>
@@ -412,6 +431,25 @@
           <input id="deliveryFee" type="text" inputmode="numeric" data-money="1" autocomplete="off" placeholder="0.00" disabled>
         </div>
       </div>
+      <div class="charge-row off" id="discountRow">
+        <input class="toggle" id="discountEnable" type="checkbox">
+        <span class="charge-label">Diskaun</span>
+        <div class="charge-input-wrap">
+          <span class="unit left" id="discountRmPrefix" style="display:none">RM</span>
+          <input id="discountRate" type="number" inputmode="decimal" value="" placeholder="0" data-percent-placeholder="0" step="0.1" min="0" max="100" disabled>
+          <div class="mode-switch" id="discountModeSwitch">
+            <button type="button" class="mode-btn active" data-mode="percent">%</button>
+            <button type="button" class="mode-btn" data-mode="amount">RM</button>
+          </div>
+        </div>
+      </div>
+      <div class="order-wrap" id="discountOrderWrap">
+        <div class="order-switch" id="discountOrderSwitch">
+          <button type="button" class="order-btn active" data-order="before">Sebelum cukai &amp; caj</button>
+          <button type="button" class="order-btn" data-order="after">Selepas cukai &amp; caj</button>
+        </div>
+        <p class="order-hint" id="discountOrderHint"></p>
+      </div>
     </div>
     <div class="check-field">
       <label for="billCheck">Jumlah dalam resit (untuk semak, tak wajib)</label>
@@ -421,7 +459,7 @@
       </div>
     </div>
     <div class="round-field">
-      <input id="roundToggle" type="checkbox">
+      <input id="roundToggle" type="checkbox" checked>
       <label for="roundToggle">Bundarkan jumlah setiap orang ke 5 sen terdekat</label>
     </div>
 
@@ -461,6 +499,8 @@ let personSeq = 0;
 let itemSeq = 0;
 let taxMode = 'percent';
 let scMode = 'percent';
+let discountMode = 'percent';
+let discountOrder = 'before';   // 'before' = diskaun dulu, 'after' = cukai & caj atas harga asal
 
 // ===== Input amaun gaya bank =====
 // Digit masuk dari belakang (sen): tekan 2 -> 0.02, tekan 2 lagi -> 0.22, tekan 2 lagi -> 2.22.
@@ -527,7 +567,7 @@ function setMoneyMode(input, on){
     input.inputMode = 'decimal';
     delete input.dataset.money;
     input.step = '0.1';
-    input.placeholder = '';
+    input.placeholder = input.dataset.percentPlaceholder || '';
   }
 }
 
@@ -577,14 +617,28 @@ function resetAll(){
   document.getElementById('deliveryEnable').checked = false;
   document.getElementById('deliveryFee').value = '';
 
+  // Reset Diskaun ke default: OFF, mod %, kosong, ditolak SEBELUM cukai & caj
+  document.getElementById('discountEnable').checked = false;
+  discountMode = 'percent';
+  discountOrder = 'before';
+  setMoneyMode(document.getElementById('discountRate'), false);
+  document.getElementById('discountRate').value = '';
+  document.getElementById('discountRmPrefix').style.display = 'none';
+  document.getElementById('discountModeSwitch').querySelectorAll('.mode-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.mode === 'percent');
+  });
+  document.getElementById('discountOrderSwitch').querySelectorAll('.order-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.order === 'before');
+  });
+
   // Terapkan semula status enable/disable pada setiap charge row
-  ['taxEnable','scEnable','deliveryEnable'].forEach(id => {
+  ['taxEnable','scEnable','deliveryEnable','discountEnable'].forEach(id => {
     document.getElementById(id).dispatchEvent(new Event('change'));
   });
 
   // Reset jumlah resit & rounding
   document.getElementById('billCheck').value = '';
-  document.getElementById('roundToggle').checked = false;
+  document.getElementById('roundToggle').checked = true;
 
   render();
 }
@@ -696,6 +750,21 @@ function escapeHtml(s){
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+// Agih jumlah (dalam sen) ikut berat (cth subtotal makanan). Kaedah baki terbesar:
+// setiap orang dapat bahagian bulat dulu, baki sen diberi kepada yang pecahan paling besar,
+// jadi jumlah semua bahagian SENTIASA sama tepat dengan jumlah asal.
+function distributeCents(totalCents, weights){
+  const sum = weights.reduce((a, b) => a + b, 0);
+  if(totalCents <= 0 || sum <= 0) return weights.map(() => 0);
+  const exact = weights.map(w => totalCents * w / sum);
+  const out = exact.map(Math.floor);
+  let left = totalCents - out.reduce((a, b) => a + b, 0);
+  const order = exact.map((_, i) => i).sort((a, b) =>
+    (exact[b] - out[b]) - (exact[a] - out[a]) || weights[b] - weights[a] || a - b);
+  for(let k = 0; k < left; k++) out[order[k % order.length]]++;
+  return out;
+}
+
 function computeTotals(){
   const taxEnabled = document.getElementById('taxEnable').checked;
   const scEnabled = document.getElementById('scEnable').checked;
@@ -704,6 +773,8 @@ function computeTotals(){
   const taxInput = parseFloat(document.getElementById('taxRate').value) || 0;
   const scInput = parseFloat(document.getElementById('scRate').value) || 0;
   const deliveryFee = deliveryEnabled ? (parseFloat(document.getElementById('deliveryFee').value) || 0) : 0;
+  const discountEnabled = document.getElementById('discountEnable').checked;
+  const discountInput = parseFloat(document.getElementById('discountRate').value) || 0;
 
   const perPerson = people.map((p, idx) => {
     const subtotal = p.items.reduce((s,it) => s + (parseFloat(it.price)||0), 0);
@@ -713,9 +784,28 @@ function computeTotals(){
   const grandSubtotal = perPerson.reduce((s,p)=>s+p.subtotal,0);
   const peopleCount = perPerson.length || 1;
 
+  // Diskaun: kira jumlah diskaun seluruh bil (dalam sen), kemudian agih ikut nisbah
+  // makanan setiap orang dengan kaedah "baki terbesar" supaya jumlah semua orang
+  // SENTIASA sama tepat dengan jumlah diskaun bil (tiada beza 1 sen).
+  // Tak boleh lebih daripada jumlah makanan.
+  let discountTotalCents = 0;
+  if(discountEnabled && grandSubtotal > 0){
+    const rawDiscount = (discountMode === 'percent')
+      ? grandSubtotal * Math.min(100, Math.max(0, discountInput)) / 100
+      : Math.max(0, discountInput);
+    discountTotalCents = Math.min(Math.round(rawDiscount * 100), Math.round(grandSubtotal * 100));
+  }
+  const discountCents = distributeCents(discountTotalCents, perPerson.map(p => p.subtotal));
+
+  // Asas pengiraan cukai & caj (kalau dalam mod %):
+  //  - 'before' : harga makanan SELEPAS diskaun
+  //  - 'after'  : harga makanan ASAL (diskaun ditolak kemudian)
+  const taxBase = perPerson.map((p, i) => discountOrder === 'before' ? (p.subtotal - discountCents[i] / 100) : p.subtotal);
+  const grandTaxBase = taxBase.reduce((a, b) => a + b, 0);
+
   // Jumlah caj keseluruhan (sebelum dibahagi ikut nisbah setiap orang).
-  const totalTaxAmount = !taxEnabled ? 0 : (taxMode === 'percent' ? grandSubtotal * (taxInput/100) : taxInput);
-  const totalScAmount = !scEnabled ? 0 : (scMode === 'percent' ? grandSubtotal * (scInput/100) : scInput);
+  const totalTaxAmount = !taxEnabled ? 0 : (taxMode === 'percent' ? grandTaxBase * (taxInput/100) : taxInput);
+  const totalScAmount = !scEnabled ? 0 : (scMode === 'percent' ? grandTaxBase * (scInput/100) : scInput);
 
   // Bahagi caj penghantaran SAMA RATA dalam unit SEN (bukan RM terus), dan letak
   // baki sen (kalau tak boleh dibahagi genap, cth RM7/3) pada orang yang makan
@@ -738,17 +828,19 @@ function computeTotals(){
   // akan SENTIASA padan tepat bila ditambah manual — sebab "Jumlah bayar" memang
   // dibina terus dari nombor yang sama yang dipaparkan, bukan dikira berasingan.
   const results = perPerson.map((p, idx) => {
-    const share = grandSubtotal > 0 ? p.subtotal / grandSubtotal : 0;
+    const share = grandTaxBase > 0 ? taxBase[idx] / grandTaxBase : 0;
     const taxAmt = Math.round(totalTaxAmount * share * 100) / 100;
     const scAmt = Math.round(totalScAmount * share * 100) / 100;
     const deliveryAmt = (deliveryBaseCents + (deliveryBonusIdx.has(idx) ? 1 : 0)) / 100;
-    const total = Math.round((p.subtotal + taxAmt + scAmt + deliveryAmt) * 100) / 100;
+    const discountAmt = discountCents[idx] / 100;
+    const total = Math.round((p.subtotal - discountAmt + taxAmt + scAmt + deliveryAmt) * 100) / 100;
     return {
       ...p,
       share,
       taxAmt,
       scAmt,
       deliveryAmt,
+      discountAmt,
       total
     };
   });
@@ -760,7 +852,7 @@ function computeTotals(){
   // Untuk breakdown "Jumlah cukai/caj/penghantaran", papar terus angka ASAL bil
   // (sebelum dibahagi ikut orang) — bukan jumlah dari bahagian setiap orang yang
   // dah dibundar (yang kadang lari 1 sen akibat pembundaran, cth RM5 jadi RM5.01).
-  return {results, grandSubtotal, grandTax: totalTaxAmount, grandSc: totalScAmount, grandDelivery: deliveryFee, deliveryFee, grandTotal, taxEnabled, scEnabled, deliveryEnabled};
+  return {results, grandSubtotal, grandTax: totalTaxAmount, grandSc: totalScAmount, grandDelivery: deliveryFee, deliveryFee, grandDiscount: discountTotalCents / 100, grandTotal, taxEnabled, scEnabled, deliveryEnabled, discountEnabled, discountOrder};
 }
 
 function roundToNearest5Sen(n){
@@ -777,7 +869,7 @@ function computeDisplayTotals(results, doRound){
   return results.map(r => r.total);
 }
 
-function buildPersonBlocksHTML(results, taxEnabled, scEnabled, deliveryEnabled, doRound){
+function buildPersonBlocksHTML(results, taxEnabled, scEnabled, deliveryEnabled, doRound, discountEnabled, discountOrderMode){
   let html = '';
   let roundedSum = 0;
   const displayTotals = computeDisplayTotals(results, doRound);
@@ -795,13 +887,19 @@ function buildPersonBlocksHTML(results, taxEnabled, scEnabled, deliveryEnabled, 
         return `<div class="rline sub"><span>${escapeHtml(label)}</span><span class="amt">${fmt(parseFloat(it.price)||0)}</span></div>`;
       }).join('');
 
+    const discountLine = (discountEnabled && r.discountAmt > 0)
+      ? `<div class="rline sub discount"><span>Diskaun</span><span class="amt">-${fmt(r.discountAmt)}</span></div>`
+      : '';
+
     html += `
       <div class="rperson">
         <p class="rperson-name">${escapeHtml(r.name || 'Tanpa nama')}</p>
         ${itemLines}
+        ${discountOrderMode === 'before' ? discountLine : ''}
         ${taxEnabled ? `<div class="rline sub"><span>Cukai perkhidmatan</span><span class="amt">${fmt(r.taxAmt)}</span></div>` : ''}
         ${scEnabled ? `<div class="rline sub"><span>Caj perkhidmatan</span><span class="amt">${fmt(r.scAmt)}</span></div>` : ''}
         ${deliveryEnabled ? `<div class="rline sub"><span>Caj penghantaran</span><span class="amt">${fmt(r.deliveryAmt)}</span></div>` : ''}
+        ${discountOrderMode === 'after' ? discountLine : ''}
         ${roundDiffCents !== 0 ? `<div class="rline round-note"><span>Bundaran</span><span class="amt">${roundDiffCents > 0 ? '+' : '-'}${fmt(Math.abs(roundDiffCents)/100)}</span></div>` : ''}
         <div class="rline total"><span>Jumlah bayar</span><span class="amt">${fmt(roundedTotal)}</span></div>
       </div>
@@ -810,7 +908,7 @@ function buildPersonBlocksHTML(results, taxEnabled, scEnabled, deliveryEnabled, 
   return {html, roundedSum};
 }
 
-function buildGrandBreakdownHTML(grandTax, grandSc, grandDelivery, taxEnabled, scEnabled, deliveryEnabled){
+function buildGrandBreakdownHTML(grandTax, grandSc, grandDelivery, taxEnabled, scEnabled, deliveryEnabled, grandDiscount, discountEnabled, discountOrderMode){
   const lines = [];
   const taxRateVal = document.getElementById('taxRate').value;
   const scRateVal = document.getElementById('scRate').value;
@@ -819,12 +917,35 @@ function buildGrandBreakdownHTML(grandTax, grandSc, grandDelivery, taxEnabled, s
   if(taxEnabled) lines.push(`<div class="rline sub"><span>${taxLabel}</span><span class="amt">${fmt(grandTax)}</span></div>`);
   if(scEnabled) lines.push(`<div class="rline sub"><span>${scLabel}</span><span class="amt">${fmt(grandSc)}</span></div>`);
   if(deliveryEnabled) lines.push(`<div class="rline sub"><span>Jumlah caj penghantaran</span><span class="amt">${fmt(grandDelivery)}</span></div>`);
+  if(discountEnabled && grandDiscount > 0){
+    const discRateVal = document.getElementById('discountRate').value;
+    const discLabel = (discountMode === 'percent') ? `Jumlah diskaun (${discRateVal}%)` : 'Jumlah diskaun';
+    const discLine = `<div class="rline sub discount"><span>${discLabel}</span><span class="amt">-${fmt(grandDiscount)}</span></div>`;
+    if(discountOrderMode === 'before') lines.unshift(discLine); else lines.push(discLine);
+  }
   return lines.join('');
 }
 
+// Papar/sembunyi pilihan "sebelum/selepas cukai & caj" dan kemas kini ayat penerangan.
+function updateDiscountOrderUI(discountEnabled, taxEnabled, scEnabled){
+  document.getElementById('discountOrderWrap').classList.toggle('on', discountEnabled);
+  const taxFixed = !taxEnabled || taxMode === 'amount';
+  const scFixed = !scEnabled || scMode === 'amount';
+  let text;
+  if(taxFixed && scFixed){
+    text = 'Cukai & caj dalam mod RM (atau dimatikan), jadi pilihan ni tak ubah jumlah.';
+  } else if(discountOrder === 'before'){
+    text = 'Cukai & caj perkhidmatan dikira atas harga SELEPAS diskaun.';
+  } else {
+    text = 'Cukai & caj perkhidmatan dikira atas harga ASAL, diskaun ditolak kemudian.';
+  }
+  document.getElementById('discountOrderHint').textContent = text;
+}
+
 function renderResults(){
-  const {results, grandSubtotal, grandTax, grandSc, grandDelivery, grandTotal, taxEnabled, scEnabled, deliveryEnabled} = computeTotals();
+  const {results, grandSubtotal, grandTax, grandSc, grandDelivery, grandDiscount, grandTotal, taxEnabled, scEnabled, deliveryEnabled, discountEnabled} = computeTotals();
   const resDiv = document.getElementById('results');
+  updateDiscountOrderUI(discountEnabled, taxEnabled, scEnabled);
   const doRound = document.getElementById('roundToggle').checked;
 
   let displayedGrandTotal = grandTotal;
@@ -833,10 +954,10 @@ function renderResults(){
     resDiv.innerHTML = '<p class="empty-hint">Masukkan harga makanan setiap orang dulu.</p>';
     document.getElementById('grandBreakdown').innerHTML = '';
   } else {
-    const {html, roundedSum} = buildPersonBlocksHTML(results, taxEnabled, scEnabled, deliveryEnabled, doRound);
+    const {html, roundedSum} = buildPersonBlocksHTML(results, taxEnabled, scEnabled, deliveryEnabled, doRound, discountEnabled, discountOrder);
     resDiv.innerHTML = html;
     displayedGrandTotal = roundedSum;
-    document.getElementById('grandBreakdown').innerHTML = buildGrandBreakdownHTML(grandTax, grandSc, grandDelivery, taxEnabled, scEnabled, deliveryEnabled);
+    document.getElementById('grandBreakdown').innerHTML = buildGrandBreakdownHTML(grandTax, grandSc, grandDelivery, taxEnabled, scEnabled, deliveryEnabled, grandDiscount, discountEnabled, discountOrder);
   }
 
   document.getElementById('grandAmt').textContent = fmt(displayedGrandTotal);
@@ -874,6 +995,7 @@ document.getElementById('resetBtn').addEventListener('click', () => {
 });
 document.getElementById('taxRate').addEventListener('input', renderResults);
 document.getElementById('scRate').addEventListener('input', renderResults);
+document.getElementById('discountRate').addEventListener('input', renderResults);
 document.getElementById('deliveryFee').addEventListener('input', renderResults);
 document.getElementById('billCheck').addEventListener('input', renderResults);
 document.getElementById('roundToggle').addEventListener('change', renderResults);
@@ -897,6 +1019,7 @@ function setupChargeToggle(checkboxId, rowId, inputId){
 setupChargeToggle('taxEnable', 'taxRow', 'taxRate');
 setupChargeToggle('scEnable', 'scRow', 'scRate');
 setupChargeToggle('deliveryEnable', 'deliveryRow', 'deliveryFee');
+setupChargeToggle('discountEnable', 'discountRow', 'discountRate');
 
 function setupModeSwitch(switchId, inputId, prefixId, defaultPercentValue, setMode){
   const wrap = document.getElementById(switchId);
@@ -923,6 +1046,18 @@ function setupModeSwitch(switchId, inputId, prefixId, defaultPercentValue, setMo
 }
 setupModeSwitch('taxModeSwitch', 'taxRate', 'taxRmPrefix', '6', m => { taxMode = m; });
 setupModeSwitch('scModeSwitch', 'scRate', 'scRmPrefix', '10', m => { scMode = m; });
+setupModeSwitch('discountModeSwitch', 'discountRate', 'discountRmPrefix', '', m => { discountMode = m; });
+
+// Pilihan: diskaun ditolak SEBELUM atau SELEPAS cukai & caj
+document.getElementById('discountOrderSwitch').querySelectorAll('.order-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    discountOrder = btn.dataset.order;
+    document.getElementById('discountOrderSwitch').querySelectorAll('.order-btn').forEach(b => {
+      b.classList.toggle('active', b === btn);
+    });
+    renderResults();
+  });
+});
 
 const ZIGZAG_PATH = 'M0,6 L0,3 L2.5,0 L5,3 L7.5,0 L10,3 L12.5,0 L15,3 L17.5,0 L20,3 L22.5,0 L25,3 L27.5,0 L30,3 L32.5,0 L35,3 L37.5,0 L40,3 L42.5,0 L45,3 L47.5,0 L50,3 L52.5,0 L55,3 L57.5,0 L60,3 L62.5,0 L65,3 L67.5,0 L70,3 L72.5,0 L75,3 L77.5,0 L80,3 L82.5,0 L85,3 L87.5,0 L90,3 L92.5,0 L95,3 L97.5,0 L100,3 L100,6 Z';
 const ZIGZAG_PATH_FLIPPED = 'M0,0 L0,3 L2.5,6 L5,3 L7.5,6 L10,3 L12.5,6 L15,3 L17.5,6 L20,3 L22.5,6 L25,3 L27.5,6 L30,3 L32.5,6 L35,3 L37.5,6 L40,3 L42.5,6 L45,3 L47.5,6 L50,3 L52.5,6 L55,3 L57.5,6 L60,3 L62.5,6 L65,3 L67.5,6 L70,3 L72.5,6 L75,3 L77.5,6 L80,3 L82.5,6 L85,3 L87.5,6 L90,3 L92.5,6 L95,3 L97.5,6 L100,3 L100,0 Z';
@@ -935,7 +1070,7 @@ function formatDateDDMMYYYY(d){
 }
 
 function buildShareReceiptHTML(){
-  const {results, grandSubtotal, grandTax, grandSc, grandDelivery, grandTotal, taxEnabled, scEnabled, deliveryEnabled} = computeTotals();
+  const {results, grandSubtotal, grandTax, grandSc, grandDelivery, grandDiscount, grandTotal, taxEnabled, scEnabled, deliveryEnabled, discountEnabled} = computeTotals();
   const doRound = document.getElementById('roundToggle').checked;
 
   let resultsHTML, displayedGrandTotal, breakdownHTML;
@@ -944,10 +1079,10 @@ function buildShareReceiptHTML(){
     displayedGrandTotal = 0;
     breakdownHTML = '';
   } else {
-    const {html, roundedSum} = buildPersonBlocksHTML(results, taxEnabled, scEnabled, deliveryEnabled, doRound);
+    const {html, roundedSum} = buildPersonBlocksHTML(results, taxEnabled, scEnabled, deliveryEnabled, doRound, discountEnabled, discountOrder);
     resultsHTML = html;
     displayedGrandTotal = roundedSum;
-    breakdownHTML = buildGrandBreakdownHTML(grandTax, grandSc, grandDelivery, taxEnabled, scEnabled, deliveryEnabled);
+    breakdownHTML = buildGrandBreakdownHTML(grandTax, grandSc, grandDelivery, taxEnabled, scEnabled, deliveryEnabled, grandDiscount, discountEnabled, discountOrder);
   }
 
   const dateStr = formatDateDDMMYYYY(new Date());
